@@ -15,7 +15,7 @@ Plays **side-by-side (SBS)** and **top-bottom** 3D movies on a 120 Hz monitor wi
 
 It uses **mpv** (NVDEC hardware decoding, every format, audio, seeking) and the [**3dvisionlinux**](https://github.com/ArturViaderdev/Nvidia3dVisionLinux) layer, which in this mode does not touch the geometry: it takes the left and right half of every frame and shows each to its eye.
 
-Also: **3D Blu-ray** folders and ISOs without re-encoding, **YouTube 3D** and other web links, **DeoVR** (catalogue and login), whole folders, and a **window** to choose all that (`3dvision-gui`, the same one as VR Video Player without the VR options). VR videos (180° / 360°) need a VR headset: they are recognised and refused.
+Also: **3D Blu-ray** folders and ISOs without re-encoding, **MV-HEVC** 3D video (iPhone / Vision Pro spatial video, detected by itself), **YouTube 3D** and other web links, **DeoVR** (catalogue and login), whole folders, and a **window** to choose all that (`3dvision-gui`, the same one as VR Video Player without the VR options). VR videos (180° / 360°) need a VR headset: they are recognised and refused.
 
 ## Installation
 
@@ -87,6 +87,28 @@ audio: no need to convert them to SBS first.
 
 Full details: [bluray/README.md](bluray/README.md). `install.sh` builds it (needs `g++`).
 
+## MV-HEVC 3D video (two views)
+
+MV-HEVC is the 3D format of Apple's spatial video (iPhone, Apple Vision Pro) and of gamestream recordings with
+`record_3d = mvhevc`: the file holds the left eye and, as a second layer, the right eye, each at full resolution.
+It is **detected by itself** (`.mov` / `.mp4` with an `lhvC` box, or the "Stereo 3D" metadata ffmpeg reads from it)
+and played in real 3D: `3dvision-mvhevc` decodes both views with ffmpeg, puts them side by side and mpv shows them
+with the file's audio through the 3dvisionlinux layer. Folders with such videos play them one by one.
+
+    3dvision-play spatial.mov                  # detected by itself
+    3dvision-mvhevc --check spatial.mov        # is it MV-HEVC, and can this ffmpeg decode both views?
+    3dvision-mvhevc --start 0:05:00 spatial.mov
+
+- Needs **ffmpeg 7.1 or newer** (the first one that decodes both views; Debian 13 has it). Another one:
+  `NV3D_FFMPEG=/path/ffmpeg`.
+- Decoding is done by the CPU (the GPU decoder only gives the first view): 2 x 1080p60 is easy, 2 x 1440p60
+  needs a good processor (`--check` says how many frames per second it decodes).
+- Seeking with the keys as in 3D Blu-ray (left/right ±10 s, up/down ±1 min, PgUp/PgDn ±10 min): it restarts the
+  decoder at the new point. No subtitles. The eye of the first view is the left one (`--swap` if not).
+- **YouTube**: YouTube converts MV-HEVC uploads to its own 3D format, top-bottom (below), so their YouTube
+  link plays in 3D like any other YouTube 3D video. If a web link gives the MV-HEVC stream itself, the player
+  detects it and plays it as above.
+
 ## Online videos: recent yt-dlp
 
 `3dvision-play` plays web videos (YouTube and every site supported by **yt-dlp**) through mpv, which uses yt-dlp to get the video. YouTube changes its site often and old yt-dlp versions stop working (errors like *"Requested format is not available"*, *"Sign in to confirm"* or the video simply not starting). The version in Debian/Ubuntu packages is usually too old, so install the latest one in `~/.local/bin` (it takes priority over the system one):
@@ -100,9 +122,16 @@ yt-dlp --version        # check it is the new one (if not, ~/.local/bin is not i
 
 Update it from time to time, or whenever YouTube stops working: `yt-dlp -U`.
 
-Quality: up to 4K by default; `--quality 1440` / `1080` (or the window's **Online quality**). A yt-dlp format of
-your own: `NV3D_YTDL_FORMAT="bestvideo[height<=1080]+bestaudio" 3dvision-play URL`. Online videos are 3D only
-when the video says so (YouTube's 3D metadata, or SBS / 3D / OU in the title or tags); otherwise they play in 2D.
+Quality: up to 4K by default (per eye); `--quality 1440` / `1080` (or the window's **Online quality**). A yt-dlp
+format of your own: `NV3D_YTDL_FORMAT="bestvideo[height<=1080]+bestaudio" 3dvision-play URL`. Online videos are 3D
+only when the video says so (YouTube's 3D metadata, or SBS / 3D / OU in the title or tags) or by its shape;
+otherwise they play in 2D.
+
+**YouTube 3D** now comes **top-bottom**, both eyes in a frame twice as tall: a 16:9 video in 3D arrives as an 8:9
+frame (YouTube's "1080p" of such a video is 960x1080, each eye 960x540), often without 3D metadata. The player
+recognises that shape and plays it as full top-bottom; MV-HEVC uploads (iPhone / Vision Pro spatial video,
+gamestream's `record_3d = mvhevc`) come that way too. YouTube processes the higher resolutions later than the low
+ones, and some formats need a JavaScript runtime for yt-dlp (deno: `curl -fsSL https://deno.land/install.sh | sh`).
 The window's **Update yt-dlp** downloads it the first time and updates it later.
 
 ## DeoVR
@@ -152,7 +181,7 @@ Reproduce películas 3D **lado a lado (SBS)** y **arriba/abajo** en el monitor d
 
 Funciona con **mpv** (decodificación por hardware NVDEC, todos los formatos, audio, avance) y la capa [**3dvisionlinux**](https://github.com/ArturViaderdev/Nvidia3dVisionLinux), que en este modo no toca la geometría: coge la mitad izquierda y la derecha de cada imagen y las muestra a cada ojo.
 
-Además: carpetas e ISOs de **Blu-ray 3D** sin recodificar, enlaces de **YouTube 3D** y otras webs, **DeoVR** (catálogo e inicio de sesión), carpetas enteras y una **ventana** para elegir todo eso (`3dvision-gui`, la misma que la de VR Video Player sin las opciones de VR). Los vídeos VR (180° / 360°) necesitan un visor VR: se reconocen y no se reproducen.
+Además: carpetas e ISOs de **Blu-ray 3D** sin recodificar, vídeo 3D **MV-HEVC** (vídeos espaciales de iPhone / Vision Pro, se detecta solo), enlaces de **YouTube 3D** y otras webs, **DeoVR** (catálogo e inicio de sesión), carpetas enteras y una **ventana** para elegir todo eso (`3dvision-gui`, la misma que la de VR Video Player sin las opciones de VR). Los vídeos VR (180° / 360°) necesitan un visor VR: se reconocen y no se reproducen.
 
 ## Instalación
 
@@ -225,6 +254,30 @@ audio original del disco: ya no hace falta convertirlos antes a SBS.
 
 Todos los detalles: [bluray/README.md](bluray/README.md). `install.sh` lo compila (necesita `g++`).
 
+## Vídeo 3D MV-HEVC (dos vistas)
+
+MV-HEVC es el formato 3D de los vídeos espaciales de Apple (iPhone, Apple Vision Pro) y de las grabaciones de
+gamestream con `record_3d = mvhevc`: el archivo lleva el ojo izquierdo y, como segunda capa, el derecho, cada uno a
+resolución completa. **Se detecta solo** (`.mov` / `.mp4` con caja `lhvC`, o los metadatos "Stereo 3D" que lee
+ffmpeg) y se ve en 3D de verdad: `3dvision-mvhevc` decodifica las dos vistas con ffmpeg, las pone lado a lado y mpv
+las muestra con el audio del archivo a través de la capa 3dvisionlinux. Las carpetas con estos vídeos los ponen
+uno a uno.
+
+    3dvision-play espacial.mov                 # se detecta solo
+    3dvision-mvhevc --check espacial.mov       # ¿es MV-HEVC, y este ffmpeg decodifica las dos vistas?
+    3dvision-mvhevc --start 0:05:00 espacial.mov
+
+- Necesita **ffmpeg 7.1 o más nuevo** (el primero que decodifica las dos vistas; Debian 13 lo trae). Otro:
+  `NV3D_FFMPEG=/ruta/ffmpeg`.
+- La decodificación la hace el procesador (el decodificador de la gráfica solo da la primera vista): 2 x 1080p60
+  va sobrado, 2 x 1440p60 necesita un buen procesador (`--check` dice cuántos fotogramas por segundo decodifica).
+- Avance con las teclas como en el Blu-ray 3D (izq/der ±10 s, arriba/abajo ±1 min, RePag/AvPag ±10 min): vuelve a
+  arrancar el decodificador en el nuevo punto. Sin subtítulos. El ojo de la primera vista es el izquierdo (`--swap`
+  si no).
+- **YouTube**: YouTube convierte los vídeos MV-HEVC a su propio formato 3D, arriba/abajo (más abajo), así que su
+  enlace de YouTube se ve en 3D como cualquier otro vídeo 3D de YouTube. Si un enlace web da el propio vídeo
+  MV-HEVC, el reproductor lo detecta y lo pone como arriba.
+
 ## Vídeos online: yt-dlp reciente
 
 `3dvision-play` reproduce vídeos de internet (YouTube y todas las webs que admita **yt-dlp**) a través de mpv, que usa yt-dlp para obtener el vídeo. YouTube cambia su web a menudo y las versiones viejas de yt-dlp dejan de funcionar (errores como *"Requested format is not available"*, *"Sign in to confirm"* o simplemente el vídeo no arranca). La versión de los paquetes de Debian/Ubuntu suele estar demasiado vieja, así que instala la última en `~/.local/bin` (tiene prioridad sobre la del sistema):
@@ -240,8 +293,15 @@ Actualízalo de vez en cuando, o cuando YouTube deje de funcionar: `yt-dlp -U`.
 
 Calidad: hasta 4K por defecto; `--quality 1440` / `1080` (o **Calidad online** en la ventana). Un formato de
 yt-dlp propio: `NV3D_YTDL_FORMAT="bestvideo[height<=1080]+bestaudio" 3dvision-play URL`. Los vídeos online son 3D
-solo si el vídeo lo dice (metadatos 3D de YouTube, o SBS / 3D / OU en el título o las etiquetas); si no, se ven
-en 2D. **Actualizar yt-dlp** de la ventana lo descarga la primera vez y lo actualiza después.
+solo si el vídeo lo dice (metadatos 3D de YouTube, o SBS / 3D / OU en el título o las etiquetas) o por su forma; si
+no, se ven en 2D. La calidad es la de cada ojo.
+
+**El 3D de YouTube** llega ahora **arriba/abajo**, los dos ojos en una imagen el doble de alta: un vídeo 16:9 en 3D
+llega como una imagen 8:9 (el "1080p" de YouTube de un vídeo así es 960x1080, cada ojo 960x540), muchas veces sin
+metadatos 3D. El reproductor reconoce esa forma y lo pone como arriba/abajo completo; los vídeos MV-HEVC (vídeo
+espacial de iPhone / Vision Pro, `record_3d = mvhevc` de gamestream) llegan también así. YouTube procesa las
+resoluciones altas más tarde que las bajas, y algunos formatos necesitan un motor de JavaScript para yt-dlp (deno:
+`curl -fsSL https://deno.land/install.sh | sh`). **Actualizar yt-dlp** de la ventana lo descarga la primera vez y lo actualiza después.
 
 ## DeoVR
 

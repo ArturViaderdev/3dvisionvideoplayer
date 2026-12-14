@@ -7,9 +7,9 @@ cd "$(dirname "$0")"
 BIN="$HOME/.local/bin"
 SHARE="${XDG_DATA_HOME:-$HOME/.local/share}"
 mkdir -p "$BIN" "$SHARE/applications"
-cp 3dvision-play 3dvision-gui 3dvision-web "$BIN/"
-chmod +x "$BIN/3dvision-play" "$BIN/3dvision-gui" "$BIN/3dvision-web"
-echo "Instalado: $BIN/3dvision-play, 3dvision-gui, 3dvision-web"
+cp 3dvision-play 3dvision-gui 3dvision-web 3dvision-mvhevc "$BIN/"
+chmod +x "$BIN/3dvision-play" "$BIN/3dvision-gui" "$BIN/3dvision-web" "$BIN/3dvision-mvhevc"
+echo "Instalado: $BIN/3dvision-play, 3dvision-gui, 3dvision-web, 3dvision-mvhevc"
 cat > "$SHARE/applications/3dvisionvideoplayer.desktop" <<EOF
 [Desktop Entry]
 Type=Application
@@ -32,6 +32,8 @@ else
 fi
 command -v mpv >/dev/null || echo "Falta mpv:     sudo apt install mpv"
 command -v ffprobe >/dev/null || echo "Falta ffmpeg:  sudo apt install ffmpeg  (para detectar el formato y los subtitulos)"
+python3 "$BIN/3dvision-mvhevc" --check /dev/null 2>/dev/null | grep -q "NO ENCONTRADO" && \
+  echo "Aviso: para los videos MV-HEVC (3D de dos vistas) hace falta ffmpeg 7.1 o mas nuevo"
 python3 -c "import tkinter" 2>/dev/null || echo "Falta python3-tk para la ventana:  sudo apt install python3-tk"
 python3 -c "import keyring" 2>/dev/null || command -v secret-tool >/dev/null 2>&1 || echo "Opcional, para recordar la contrasena de DeoVR:  sudo apt install python3-keyring"
 D="${XDG_DATA_HOME:-$HOME/.local/share}/vulkan/implicit_layer.d/3dvision.json"

@@ -1,0 +1,441 @@
+#!/usr/bin/env python3
+# 3dvision-mvhevc - plays MV-HEVC 3D video (two views: iPhone / Apple Vision Pro spatial video,
+# gamestream recordings with record_3d = mvhevc, and any .mov / .mp4 with hvcC + lhvC) in real 3D on
+# NVIDIA 3D Vision glasses. ffmpeg (7.1 or newer) decodes both views and puts them side by side at
+# full resolution; mpv plays that with the file's own audio through the 3dvisionlinux layer.
+#
+#   3dvision-mvhevc VIDEO.mov                 a file (or a direct http(s) link to one)
+#   3dvision-mvhevc --start 0:02:30 VIDEO     start there
+#   3dvision-mvhevc --swap VIDEO              swap eyes
+#   3dvision-mvhevc --check VIDEO             is it MV-HEVC, and can this ffmpeg decode both views? (no playback)
+#   3dvision-mvhevc --is VIDEO                exit status 0 if it is MV-HEVC (for 3dvision-play)
+#   3dvision-mvhevc --audio URL VIDEO_URL     online: video and audio as separate links (yt-dlp DASH)
+#   3dvision-mvhevc --headers "K: V" ...      HTTP headers for the links
+#   Other --xxx options go to mpv (e.g. --volume=80).
+#
+# Keys: left/right -/+10 s, Shift -/+5 s, up/down +/-1 min, PgUp/PgDn +/-10 min, space pause, q quit.
+# The video comes through a pipe, so a seek restarts ffmpeg at the new position (as 3dvision-bd).
+#
+# Copyright (C) 2026 Artur Viader Mataix. GPLv3.
+import json
+import os
+import shutil
+import socket
+import struct
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+
+HERE = os.path.dirname(os.path.realpath(__file__))
+LUA = ""
+for c in (os.path.join(HERE, "bluray", "3dvision-bd.lua"), os.path.join(HERE, "3dvision-bd.lua"),
+          os.path.expanduser("~/.local/share/3dvision/3dvision-bd.lua")):
+    if os.path.exists(c):
+        LUA = c
+        break
+
+
+def log(msg):
+    print("3dvision-mvhevc: " + msg, file=sys.stderr, flush=True)
+
+
+# ---------------------------------------------------------------------------------------------
+# is it MV-HEVC? (hvc1 / hev1 sample entry with an lhvC box: the second layer = the other eye)
+# ---------------------------------------------------------------------------------------------
+CONTAINERS = {b"moov", b"trak", b"mdia", b"minf", b"stbl", b"edts", b"udta"}
+
+
+def has_lhvc(path):
+    """True if the MP4 / MOV file has an HEVC track with a second layer (lhvC)"""
+    try:
+        f = open(path, "rb")
+    except OSError:
+        return False
+    with f:
+        size = os.fstat(f.fileno()).st_size
+
+        def walk(off, end, depth):
+            while off + 8 <= end:
+                f.seek(off)
+                h = f.read(16)
+                if len(h) < 8:
+                    return False
+                sz, typ = struct.unpack(">I4s", h[:8])
+                hl = 8
+                if sz == 1:
+                    if len(h) < 16:
+                        return False
+                    sz = struct.unpack(">Q", h[8:16])[0]
+                    hl = 16
+                elif sz == 0:
+                    sz = end - off
+                if sz < hl:
+                    return False
+                if typ in CONTAINERS and depth < 8:
+                    if walk(off + hl, off + sz, depth + 1):
+                        return True
+                elif typ == b"stsd":
+                    f.seek(off + hl + 8)  # version/flags + entry count
+                    ent = off + hl + 8
+                    while ent + 8 <= off + sz:
+                        f.seek(ent)
+                        esz, etyp = struct.unpack(">I4s", f.read(8))
+                        if esz < 8:
+                            break
+                        if etyp in (b"hvc1", b"hev1"):
+                            f.seek(ent + 8 + 78)  # visual sample entry fields, then its boxes
+                            data = f.read(max(0, esz - 86))
+                            if b"lhvC" in data:
+                                return True
+                        ent += esz
+                elif typ == b"mdat" and depth == 0 and off + sz >= size:
+                    pass  # (moov may come after a huge mdat: keep going)
+                off += sz
+            return False
+
+        try:
+            return walk(0, size, 0)
+        except (OSError, struct.error):
+            return False
+
+
+def ffprobe_info(src, headers=None):
+    """(width, height of one view, duration s, frame rate, mvhevc from the stream's side data)"""
+    ffprobe = shutil.which("ffprobe")
+    if not ffprobe:
+        return 0, 0, 0.0, None, False
+    cmd = [ffprobe, "-v", "error"]
+    if headers:
+        cmd += ["-headers", headers]
+    cmd += ["-select_streams", "v:0", "-show_streams", "-show_format", "-of", "json", src]
+    try:
+        out = json.loads(subprocess.run(cmd, capture_output=True, text=True, timeout=30).stdout)
+        st = out["streams"][0]
+    except (OSError, ValueError, IndexError, KeyError, subprocess.SubprocessError):
+        return 0, 0, 0.0, None, False
+    w, h = int(st.get("width") or 0), int(st.get("height") or 0)
+    dur = float(st.get("duration") or (out.get("format") or {}).get("duration") or 0.0)
+    fr = st.get("avg_frame_rate") or st.get("r_frame_rate")
+    mv = False
+    if st.get("codec_name") == "hevc":
+        for sd in st.get("side_data_list") or []:
+            # ffmpeg 7.1+ reads the vexu box as "Stereo 3D", type unspecified (two coded views)
+            if "stereo" in (sd.get("side_data_type") or "").lower() and \
+                    "unspec" in str(sd.get("type", "")).lower():
+                mv = True
+    return w, h, dur, fr, mv
+
+
+def is_mvhevc(src, headers=None):
+    if "://" not in src and has_lhvc(src):
+        return True
+    return ffprobe_info(src, headers)[4]
+
+
+def find_ffmpeg(need_https=False):
+    """an ffmpeg that can decode both views of MV-HEVC (7.1 or newer); for links, also with https
+    (an ffmpeg built without openssl / gnutls cannot open them)"""
+    cands = []
+    if os.environ.get("NV3D_FFMPEG"):
+        cands.append(os.environ["NV3D_FFMPEG"])
+    cands += ["/usr/local/bin/ffmpeg", shutil.which("ffmpeg") or "", "/usr/bin/ffmpeg"]
+    seen = set()
+    for c in cands:
+        if not c or c in seen or not os.access(c, os.X_OK):
+            continue
+        seen.add(c)
+        try:
+            h = subprocess.run([c, "-hide_banner", "-h", "decoder=hevc"], capture_output=True, text=True,
+                               timeout=10).stdout
+        except (OSError, subprocess.SubprocessError):
+            continue
+        if "view_ids" not in h:
+            continue
+        if need_https:
+            try:
+                pr = subprocess.run([c, "-hide_banner", "-protocols"], capture_output=True, text=True,
+                                    timeout=10).stdout
+            except (OSError, subprocess.SubprocessError):
+                continue
+            if "https" not in pr.split("Output:")[0]:
+                continue
+        return c
+    return None
+
+
+def parse_time(s):
+    s = str(s).strip()
+    t = 0.0
+    for p in s.split(":"):
+        t = t * 60 + float(p or 0)
+    return t
+
+
+def fmt_time(s):
+    s = int(max(0, s))
+    return "%d:%02d:%02d" % (s // 3600, s // 60 % 60, s % 60)
+
+
+def ffmpeg_cmd(ff, src, start, out, headers=None, frames=None):
+    cmd = [ff, "-hide_banner", "-v", "error", "-nostdin", "-threads", "0"]
+    if headers:
+        cmd += ["-headers", headers]
+    if start > 0:
+        cmd += ["-ss", "%.3f" % start]
+    cmd += ["-i", src,
+            # both views of the first video stream (base = left eye), side by side at full size
+            "-filter_complex", "[0:v:0:vidx:0][0:v:0:vidx:1]hstack=inputs=2,format=yuv420p[v]",
+            "-map", "[v]"]
+    if frames:
+        cmd += ["-frames:v", str(frames)]
+    cmd += ["-f", "yuv4mpegpipe", "-y", out]
+    return cmd
+
+
+# ---------------------------------------------------------------------------------------------
+# mpv control (JSON IPC)
+# ---------------------------------------------------------------------------------------------
+class Mpv:
+    def __init__(self, sock_path):
+        self.sock = socket.socket(socket.AF_UNIX)
+        for _ in range(100):
+            try:
+                self.sock.connect(sock_path)
+                break
+            except OSError:
+                time.sleep(0.1)
+        else:
+            raise SystemExit("mpv no arranco")
+        self.buf = b""
+        self.rid = 0
+        self.replies = {}
+        self.events = []
+        self.cv = threading.Condition()
+        threading.Thread(target=self._reader, daemon=True).start()
+
+    def _reader(self):
+        while True:
+            try:
+                data = self.sock.recv(65536)
+            except OSError:
+                data = b""
+            if not data:
+                with self.cv:
+                    self.events.append({"event": "shutdown"})
+                    self.cv.notify_all()
+                return
+            self.buf += data
+            while b"\n" in self.buf:
+                line, self.buf = self.buf.split(b"\n", 1)
+                try:
+                    msg = json.loads(line)
+                except ValueError:
+                    continue
+                with self.cv:
+                    if "request_id" in msg and "event" not in msg:
+                        self.replies[msg["request_id"]] = msg
+                    else:
+                        self.events.append(msg)
+                    self.cv.notify_all()
+
+    def command(self, *args, wait=True):
+        with self.cv:
+            self.rid += 1
+            rid = self.rid
+        try:
+            self.sock.sendall(json.dumps({"command": list(args), "request_id": rid}).encode() + b"\n")
+        except OSError:
+            return None
+        if not wait:
+            return None
+        with self.cv:
+            self.cv.wait_for(lambda: rid in self.replies or any(e.get("event") == "shutdown" for e in self.events), 5)
+            return self.replies.pop(rid, None)
+
+    def next_event(self, timeout):
+        with self.cv:
+            self.cv.wait_for(lambda: self.events, timeout)
+            return self.events.pop(0) if self.events else None
+
+
+# ---------------------------------------------------------------------------------------------
+def check(src, headers):
+    ff = find_ffmpeg("://" in src)
+    lh = "://" not in src and has_lhvc(src)
+    w, h, dur, fr, mv = ffprobe_info(src, headers)
+    print("archivo: %s" % src)
+    print("  caja lhvC (segunda vista): %s" % ("si" if lh else "no" if "://" not in src else "(enlace: no se mira)"))
+    print("  ffprobe: %dx%d por vista, %s, %s fps, metadatos 3D MV-HEVC: %s" % (w, h, fmt_time(dur), fr, "si" if mv else "no"))
+    print("  ffmpeg con MV-HEVC (7.1 o mas nuevo): %s" % (ff or "NO ENCONTRADO"))
+    if not (lh or mv):
+        print("RESULTADO: no es MV-HEVC")
+        return 1
+    if not ff:
+        print("RESULTADO: es MV-HEVC, pero hace falta ffmpeg 7.1 o mas nuevo para ver las dos vistas")
+        return 2
+    t0 = time.time()
+    r = subprocess.run(ffmpeg_cmd(ff, src, 0, "-", headers, frames=120)[:-2] + ["-f", "null", "-"],
+                       capture_output=True, text=True)
+    el = time.time() - t0
+    if r.returncode != 0:
+        print("RESULTADO: ffmpeg no pudo sacar las dos vistas:\n" + r.stderr.strip()[-1500:])
+        return 3
+    print("RESULTADO: OK, 120 fotogramas de las dos vistas en %.1f s (%.0f fps de decodificacion)" % (el, 120 / max(el, 1e-3)))
+    return 0
+
+
+def main():
+    args = sys.argv[1:]
+    start, swap, mpv_extra, src, audio, headers, title, do_check = 0.0, False, [], None, None, None, None, False
+    i = 0
+    while i < len(args):
+        a = args[i]
+        nxt = args[i + 1] if i + 1 < len(args) else None
+        if a == "--start":
+            start = parse_time(nxt); i += 1
+        elif a.startswith("--start="):
+            start = parse_time(a.split("=", 1)[1])
+        elif a == "--swap":
+            swap = True
+        elif a == "--check":
+            do_check = True
+        elif a == "--is":
+            do_check = "is"
+        elif a == "--audio":
+            audio = nxt; i += 1
+        elif a == "--headers":
+            headers = nxt; i += 1
+        elif a == "--title":
+            title = nxt; i += 1
+        elif a in ("-h", "--help"):
+            head = open(os.path.realpath(__file__)).read().split("\n# Copyright")[0].split("\n")[1:]
+            print("\n".join(l[2:] for l in head))
+            return 0
+        elif a.startswith("--"):
+            mpv_extra.append(a)
+        else:
+            src = a
+        i += 1
+    if not src:
+        raise SystemExit("uso: 3dvision-mvhevc [--start H:MM:SS] [--swap] [--check] VIDEO   (--help)")
+    if do_check == "is":
+        return 0 if is_mvhevc(src, headers) else 1
+    if do_check:
+        return check(src, headers)
+    ff = find_ffmpeg("://" in src)
+    if not ff:
+        raise SystemExit("Este video es MV-HEVC (3D de dos vistas) y hace falta ffmpeg 7.1 o mas nuevo para "
+                         "decodificar las dos (el que hay no sabe%s)." % (", o no abre enlaces https" if "://" in src else "") +
+                         "\nDebian 13 (trixie) ya trae ffmpeg 7.1; o indica "
+                         "uno con NV3D_FFMPEG=/ruta/ffmpeg")
+    if not shutil.which("mpv"):
+        raise SystemExit("Falta mpv: sudo apt install mpv")
+    w, h, dur, fr, _ = ffprobe_info(src, headers)
+    log("%s: %dx%d por ojo, %s, %s fps (ffmpeg: %s)" % (title or os.path.basename(src), w, h, fmt_time(dur), fr, ff))
+
+    tmp = tempfile.mkdtemp(prefix="3dvmv.")
+    log_dir = os.path.expanduser("~/.cache/3dvision")
+    os.makedirs(log_dir, exist_ok=True)
+    sock_path = os.path.join(tmp, "mpv.sock")
+    env = dict(os.environ, ENABLE_3DVISION="1", NV3D_INPUT="sbs", NV3D_PATCH="0", NV3D_SWAP="1" if swap else "0",
+               __GL_GSYNC_ALLOWED="0", __GL_VRR_ALLOWED="0")
+    aspect = "%d:%d" % (w, h) if w and h else "16:9"
+    mpv_cmd = ["mpv", "--idle=yes", "--rebase-start-time=no", "--force-window=immediate", "--vo=gpu-next",
+               "--gpu-api=vulkan", "--fs", "--ontop", "--video-aspect-override=" + aspect, "--keepaspect=yes",
+               "--osc=no", "--osd-level=0", "--sub-visibility=no", "--cache=yes", "--demuxer-readahead-secs=2",
+               "--input-ipc-server=" + sock_path, "--title=" + (title or "MV-HEVC 3D"),
+               "--log-file=" + os.path.join(log_dir, "3dvision-mvhevc-mpv.log")]
+    if headers:
+        mpv_cmd.append("--http-header-fields=" + ",".join(x for x in headers.split("\r\n") if x))
+    if LUA:
+        mpv_cmd.append("--script=" + LUA)  # seek keys (they restart ffmpeg at the new position)
+    mpv_proc = subprocess.Popen(mpv_cmd + mpv_extra, env=env)
+    mpv = Mpv(sock_path)
+
+    state = {"dec": None, "base": 0.0, "gen": 0, "restarted": 0.0}
+    asrc = audio or src
+
+    def play_from(t):
+        """(re)start decoding at t seconds"""
+        if dur > 0:
+            t = min(t, max(0.0, dur - 3))
+        t = max(0.0, t)
+        if state["dec"]:
+            try:
+                state["dec"].kill()
+            except OSError:
+                pass
+            state["dec"].wait()
+        state["gen"] += 1
+        fifo = os.path.join(tmp, "video%d.y4m" % state["gen"])
+        os.mkfifo(fifo)
+        dec = subprocess.Popen(ffmpeg_cmd(ff, src, t, fifo, headers), stderr=subprocess.PIPE, text=True, bufsize=1)
+        state["dec"] = dec
+
+        def drain(f):  # its messages: errors to the terminal, all of it in ~/.cache/3dvision
+            with open(os.path.join(log_dir, "3dvision-mvhevc-ffmpeg.log"), "a") as lf:
+                for line in f:
+                    lf.write(line)
+                    log("ffmpeg: " + line.strip())
+        threading.Thread(target=drain, args=(dec.stderr,), daemon=True).start()
+        # audio: the same file (or the audio link) from the same point
+        e = "%%%d%%%s" % (len(asrc.encode()), asrc)
+        if t > 0:
+            e += ",start=%.3f" % t
+        mpv.command("change-list", "audio-files", "clr", "")
+        mpv.command("change-list", "audio-files", "append", "edl://" + e)
+        state["base"] = t
+        mpv.command("loadfile", fifo, "replace")
+        state["restarted"] = time.time()
+        log("reproduciendo desde %s" % fmt_time(t))
+        return True
+
+    play_from(start)
+    pending = 0.0
+    pending_at = 0.0
+    try:
+        while True:
+            ev = mpv.next_event(0.1)
+            if pending and time.time() - pending_at > 0.35:  # several key presses -> one jump
+                r = mpv.command("get_property", "time-pos")
+                pos = state["base"] + float((r or {}).get("data") or 0.0)
+                play_from(pos + pending)
+                pending = 0.0
+            if state["dec"] and state["dec"].poll() not in (None, 0) and time.time() - state["restarted"] > 1:
+                if state["dec"].returncode > 0:
+                    log("ffmpeg termino con error %d (mira ~/.cache/3dvision/3dvision-mvhevc-ffmpeg.log)"
+                        % state["dec"].returncode)
+                state["dec"] = None
+            if not ev:
+                if mpv_proc.poll() is not None:
+                    break
+                continue
+            e = ev.get("event")
+            if e == "shutdown":
+                break
+            if e == "client-message":
+                a = ev.get("args") or []
+                if len(a) >= 2 and a[0] == "3dbd-seek":
+                    pending += float(a[1])
+                    pending_at = time.time()
+            elif (e == "end-file" and ev.get("reason") == "eof" and not pending
+                  and time.time() - state["restarted"] > 5):
+                mpv.command("quit", wait=False)
+                break
+    except KeyboardInterrupt:
+        pass
+    finally:
+        if state["dec"] and state["dec"].poll() is None:
+            state["dec"].kill()
+        try:
+            mpv_proc.wait(timeout=3)
+        except subprocess.TimeoutExpired:
+            mpv_proc.kill()
+        shutil.rmtree(tmp, ignore_errors=True)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main() or 0)

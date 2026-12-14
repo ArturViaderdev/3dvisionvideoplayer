@@ -52,7 +52,8 @@ FORMATS = [("auto", T("Automático", "Automatic")), ("sbs", T("SBS completo (lad
            ("htab", T("Half arriba/abajo", "Half top/bottom")), ("mono", T("2D (vídeo normal)", "2D (flat video)"))]
 QUALITIES = [("2160", "4K (2160p)"), ("1440", "1440p"), ("1080", "1080p")]
 FORMAT_NAMES = {"sbs": T("SBS completo", "Full SBS"), "hsbs": "Half SBS", "tab": T("arriba/abajo completo", "full top/bottom"),
-                "htab": T("half arriba/abajo", "half top/bottom"), "mono": "2D"}
+                "htab": T("half arriba/abajo", "half top/bottom"), "mono": "2D",
+                "mvhevc": T("MV-HEVC (dos vistas)", "MV-HEVC (two views)")}
 VR_NAME = re.compile(r"(^|[^A-Z0-9])(VR)?(180|360)([^0-9]|$)|(180|360)X(180|360)")
 
 

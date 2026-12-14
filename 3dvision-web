@@ -66,6 +66,9 @@ def probe(path, extra=(), timeout=30):
         elif "stereo" in t:
             ty = str(sd.get("type", "")).lower()
             stereo = "sbs" if "side" in ty else "tab" if ("top" in ty or "bottom" in ty) else "mono" if "2d" in ty else None
+            # MV-HEVC (two coded views, the vexu box): ffmpeg 7.1+ calls it "unspecified"
+            if stereo is None and "unspec" in ty and st.get("codec_name") == "hevc":
+                stereo = "mvhevc"
     return w, h, proj, stereo
 
 
@@ -135,8 +138,17 @@ def find_tool_first(paths):
 
 
 def ytdl_format(quality):
+    if os.environ.get("NV3D_YTDL_FORMAT"):  # (the same one 3dvision-play gives mpv)
+        return os.environ["NV3D_YTDL_FORMAT"]
     q = int(quality) if str(quality).isdigit() else 2160
-    return "bestvideo[height<=%d]+bestaudio/best[height<=%d]/best" % (q, q)
+    # quality = height of one eye: YouTube's 3D comes top-bottom (twice as tall: 1080p per eye = 1920x2160)
+    # YouTube gives a 3D video both ways: the 3D formats (8:9, eyes one above the other; YouTube calls the
+    # frame "1920x1080" or "960x1080") and 2D ones (one eye). The 3D ones first; a normal video has none.
+    return ("bestvideo[aspect_ratio>0.84][aspect_ratio<0.94][height<=%d]+bestaudio/"
+            "bestvideo[height<=%d][width<=%d]+bestaudio/best[height<=%d]/best" % (q * 2, q * 2, q * 16 // 9 + 8, q))
+
+
+LAST_STREAMS = {}
 
 
 def online_info(url, fmt):
@@ -156,12 +168,16 @@ def online_info(url, fmt):
     except (OSError, ValueError, subprocess.SubprocessError):
         err = (locals().get("r") and r.stderr.strip().splitlines() or ["?"])[-1]
         raise SystemExit("yt-dlp no pudo leer el enlace: %s\n(si es YouTube, actualiza yt-dlp: yt-dlp -U)" % err)
-    vf = None
+    vf = af = None
     for f in info.get("requested_formats") or [info]:
-        if f.get("vcodec") not in (None, "none"):
+        if f.get("vcodec") not in (None, "none") and not vf:
             vf = f
-            break
+        elif f.get("acodec") not in (None, "none") and f.get("vcodec") in (None, "none") and not af:
+            af = f
     vf = vf or info
+    # direct links, for MV-HEVC (played by 3dvision-mvhevc, not through mpv's yt-dlp)
+    LAST_STREAMS.update(vurl=vf.get("url") or "", aurl=(af or {}).get("url") or "",
+                        headers="".join("%s: %s\\r\\n" % kv for kv in (vf.get("http_headers") or {}).items()))
     w, h = int(vf.get("width") or info.get("width") or 0), int(vf.get("height") or info.get("height") or 0)
     words = " ".join([info.get("title") or "", " ".join(info.get("tags") or []),
                       " ".join(info.get("categories") or []), vf.get("format_note") or "", vf.get("format") or ""])
@@ -170,9 +186,65 @@ def online_info(url, fmt):
     if vf.get("url") and shutil.which("ffprobe"):
         hdr = "".join("%s: %s\r\n" % kv for kv in (vf.get("http_headers") or {}).items())
         pw, ph, mproj, mstereo = probe(vf["url"], extra=["-headers", hdr] if hdr else [], timeout=25)
-        if not (w and h):
-            w, h = pw, ph
+        if pw and ph:
+            w, h = pw, ph  # the stream's real frame (YouTube's own numbers are not always the frame size)
+        # what the picture is: two eyes one above the other / side by side, or one image
+        if not mstereo and not mproj:
+            LAST_STREAMS["look"] = frame_layout(vf["url"], hdr, info.get("duration") or 0)
     return info.get("title") or url, w, h, words, mproj, mstereo
+
+
+def ffmpeg_https():
+    for c in ("/usr/bin/ffmpeg", shutil.which("ffmpeg")):  # (one built with https: /usr/local may not be)
+        if not c or not os.access(c, os.X_OK):
+            continue
+        try:
+            pr = subprocess.run([c, "-hide_banner", "-protocols"], capture_output=True, text=True, timeout=10).stdout
+        except (OSError, subprocess.SubprocessError):
+            continue
+        if "https" in pr.split("Output:")[0]:
+            return c
+    return None
+
+
+def frame_layout(url, headers, duration):
+    """'tab' / 'sbs' / 'mono' from the picture itself, or None: a few frames scaled to 64x64 grey; the two
+    halves of a stereo pair are almost the same image (only the parallax differs), the halves of a normal
+    picture are not. YouTube sends 3D top-bottom, often without saying so in the stream."""
+    ff = ffmpeg_https()
+    if not ff:
+        return None
+    times = [t for t in ((duration or 60) * k for k in (0.2, 0.45, 0.7))]
+    votes = []
+    for t in times:
+        cmd = [ff, "-v", "error", "-nostdin"]
+        if headers:
+            cmd += ["-headers", headers]
+        cmd += ["-ss", "%.1f" % t, "-i", url, "-frames:v", "1", "-vf", "scale=64:64,format=gray",
+                "-f", "rawvideo", "-"]
+        try:
+            px = subprocess.run(cmd, capture_output=True, timeout=25).stdout
+        except (OSError, subprocess.SubprocessError):
+            continue
+        if len(px) != 64 * 64:
+            continue
+        rows = [px[y * 64:(y + 1) * 64] for y in range(64)]
+        tb = sum(abs(rows[y][x] - rows[y + 32][x]) for y in range(32) for x in range(64)) / 2048.0
+        lr = sum(abs(rows[y][x] - rows[y][x + 32]) for y in range(64) for x in range(32)) / 2048.0
+        flat = sum(abs(rows[y][x] - rows[y][x + 1]) for y in range(64) for x in range(63)) / 4032.0
+        if flat < 1.0:  # a black / plain frame says nothing
+            continue
+        if tb < 14 and tb < 0.45 * lr:
+            votes.append("tab")
+        elif lr < 14 and lr < 0.45 * tb:
+            votes.append("sbs")
+        else:
+            votes.append("mono")
+        log("imagen a %ds: arriba/abajo %.1f, izq/der %.1f -> %s" % (t, tb, lr, votes[-1]))
+    if not votes:
+        return None
+    best = max(set(votes), key=votes.count)
+    return best if votes.count(best) * 2 > len(votes) else None
 
 
 def online_3d_words(text):
@@ -209,8 +281,26 @@ def detect(path, isurl, layout, proj, quality):
         layout = mstereo or nstereo or vr_layout_from_size(proj, w, h)
     if proj not in ("flat", "180", "360") and not proj.startswith("fisheye"):
         raise SystemExit("--projection: flat, 180, 360 o fisheye[:GRADOS]")
+    if layout == "auto" and mstereo == "mvhevc":
+        layout = "mvhevc"  # two coded views (MV-HEVC): both eyes at full size
     if layout == "auto" and mstereo:
         layout = {"sbs": "sbs" if w * 10 >= h * 30 else "hsbs", "tab": "tab" if w * 10 <= h * 12 else "htab"}.get(mstereo, "mono")
+    look = LAST_STREAMS.pop("look", None) if isurl else None
+    if layout == "auto" and look in ("tab", "sbs"):
+        # the picture itself: two eyes (YouTube 3D comes top-bottom, often without metadata)
+        if look == "tab":
+            layout = "tab" if w * 10 <= h * 12 else "htab"
+        else:
+            layout = "sbs" if w * 10 >= h * 30 else "hsbs"
+        note = "3D %s (por la imagen)" % ("arriba/abajo" if look == "tab" else "lado a lado")
+    elif layout == "auto" and look == "mono" and not mstereo:
+        layout = "mono"
+        note = "la imagen es 2D (un solo ojo): se ve en 2D"
+    if layout == "auto" and isurl and h > 0 and 0.85 <= w / float(h) <= 0.93:
+        # 8:9 = two 16:9 eyes one above the other: how YouTube sends 3D now (also MV-HEVC uploads,
+        # converted by YouTube), often without saying so in the stream; no normal video has this shape
+        layout = "tab"
+        note = "YouTube 3D arriba/abajo (cada ojo %dx%d)" % (w, h // 2)
     if layout == "auto" and isurl:
         # online: only 3D when the video says so (stream metadata, title or tags); else a 2D video
         k = online_3d_words(words)
@@ -496,6 +586,8 @@ def resolve(url, layout, quality, force_deovr, cred):
         d = detect(url, True, layout, "auto", quality)
         d["url"] = url
         d["ytdl"] = 1
+        if d.get("layout") == "mvhevc":
+            d.update(LAST_STREAMS)
     return d
 
 
@@ -541,11 +633,12 @@ def main():
     d["vr"] = is_vr(d.get("projection"))
     if mode == "probe":
         out = dict(d)
-        out.pop("url", None)
+        for k in ("url", "vurl", "aurl", "headers"):
+            out.pop(k, None)
         print(json.dumps(out, ensure_ascii=False))
         return 0
     # --resolve: KEY=VALUE lines for the shell (values without new lines)
-    for k in ("layout", "projection", "width", "height", "ytdl", "title", "note", "url"):
+    for k in ("layout", "projection", "width", "height", "ytdl", "title", "note", "url", "vurl", "aurl", "headers"):
         print("%s=%s" % (k, str(d.get(k, "")).replace("\n", " ")))
     return 0
 

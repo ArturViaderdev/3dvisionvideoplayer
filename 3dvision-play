@@ -17,6 +17,8 @@
 #   3dvision-play --sub-track 0 peli.mkv               subtitulos internos de texto (pista 0)
 #   3dvision-play --swap ...                   invertir ojos (tambien Ctrl+Shift+F7 durante el video)
 #   3dvision-play /ruta/BLURAY  o  disco.iso   Blu-ray 3D sin recodificar (ver bluray/README.md)
+#   3dvision-play video_espacial.mov           MV-HEVC (dos vistas: iPhone, Vision Pro, grabaciones de
+#                                              gamestream): se detecta solo (necesita ffmpeg 7.1)
 #   Cualquier otra opcion se pasa a mpv (p. ej. --start=00:10:00, --aid=2, --alang=spa).
 #   Los videos VR de 180 / 360 grados no se admiten: necesitan un visor VR (vrvideoplayer).
 #   Ventana para elegir el video, enlaces web y DeoVR: 3dvision-gui
@@ -43,6 +45,7 @@ while [ $# -gt 0 ]; do
 done
 [ -n "$file" ] || { sed -n '2,22p' "$0"; exit 1; }
 here="$(dirname "$(readlink -f "$0")")"
+mvhevc="$(command -v 3dvision-mvhevc || echo "$here/3dvision-mvhevc")"
 vrname='(^|[^A-Z0-9])(VR)?(180|360)([^0-9]|$)|(180|360)X(180|360)'  # 180 / 360 VR video names
 
 isbluray() {  # carpeta con BDMV/PLAYLIST (o la propia BDMV), o imagen ISO
@@ -75,6 +78,16 @@ if [ -d "$file" ]; then
   files=("${keep[@]}")
   [ ${#files[@]} -gt 0 ] || { echo "No hay videos en la carpeta: $file"; exit 1; }
   echo "3dvision-play: ${#files[@]} videos en la carpeta"
+  # con videos MV-HEVC (dos vistas) en la carpeta: uno a uno, cada uno con su formato
+  if [ "$layout" = auto ] && [ -f "$mvhevc" ]; then
+    anymv=0
+    for f in "${files[@]}"; do python3 "$mvhevc" --is "$f" && { anymv=1; break; }; done
+    if [ "$anymv" = 1 ]; then
+      pass=(); [ "$swap" = 1 ] && pass+=(--swap)
+      for f in "${files[@]}"; do "$0" "${pass[@]}" "${mpvargs[@]}" "$f" || true; done
+      exit 0
+    fi
+  fi
   file="${files[0]}"
 fi
 
@@ -101,17 +114,36 @@ if [ "$isurl" = 1 ]; then
   fi
   [ -n "${R[note]}" ] && echo "3dvision-play: ${R[note]}"
   W="${R[width]}"; H="${R[height]}"
+  if [ "${R[layout]}" = mvhevc ] && [ "$layout" = auto ]; then
+    echo "3dvision-play: ${W}x${H} -> mvhevc (ojo ${W}:${H}): 3D de dos vistas"
+    margs=(--title "${R[title]}"); [ "$swap" = 1 ] && margs+=(--swap)
+    [ -n "${R[aurl]}" ] && margs+=(--audio "${R[aurl]}")
+    [ -n "${R[headers]}" ] && margs+=(--headers "$(printf '%b' "${R[headers]}")")
+    exec python3 "$mvhevc" "${margs[@]}" "${mpvargs[@]}" "${R[vurl]}"
+  fi
   case "${R[layout]}" in sbs) layout=full ;; hsbs) layout=half ;; tab) layout=tab ;; htab) layout=htab ;; mono) layout=mono ;; esac
   if [ "${R[ytdl]}" = 1 ]; then
     yt="$HOME/.local/bin/yt-dlp"; [ -x "$yt" ] || yt="$(command -v yt-dlp || echo yt-dlp)"
-    mpvargs=(--ytdl-format="${NV3D_YTDL_FORMAT:-bestvideo[height<=$quality]+bestaudio/best[height<=$quality]/best}"
+    # (calidad = alto de un ojo: el 3D de YouTube llega arriba/abajo, el doble de alto)
+    # (y los formatos 3D primero: YouTube da un video 3D de dos formas, 3D 8:9 arriba/abajo y 2D de un ojo)
+    mpvargs=(--ytdl-format="${NV3D_YTDL_FORMAT:-bestvideo[aspect_ratio>0.84][aspect_ratio<0.94][height<=$((quality * 2))]+bestaudio/bestvideo[height<=$((quality * 2))][width<=$((quality * 16 / 9 + 8))]+bestaudio/best[height<=$quality]/best}"
              --script-opts-append=ytdl_hook-ytdl_path="$yt" "${mpvargs[@]}")
   else
     file="${R[url]}"   # DeoVR: el enlace directo del video elegido
     mpvargs=(--ytdl=no --force-media-title="${R[title]}"
              --user-agent="Mozilla/5.0 (X11; Linux x86_64) DeoVR/1.0 3dvisionvideoplayer" "${mpvargs[@]}")
   fi
-elif command -v ffprobe >/dev/null; then
+else
+  # MV-HEVC (dos vistas: video espacial de iPhone / Vision Pro, grabaciones de gamestream): las dos
+  # vistas las decodifica ffmpeg y se ven lado a lado a resolucion completa
+  if [ "$layout" = auto ] && [ -f "$mvhevc" ] && python3 "$mvhevc" --is "$file"; then
+    [ -n "$sub$subtrack" ] && echo "3dvision-play: (los subtitulos no estan disponibles con MV-HEVC)"
+    margs=(); [ "$swap" = 1 ] && margs+=(--swap)
+    echo "3dvision-play: $(basename "$file") -> mvhevc (ojo completo): 3D de dos vistas"
+    exec python3 "$mvhevc" "${margs[@]}" "${mpvargs[@]}" "$file"
+  fi
+fi
+if [ "$isurl" = 0 ] && command -v ffprobe >/dev/null; then
   IFS=x read -r W H < <(ffprobe -v error -select_streams v:0 -show_entries stream=width,height -of csv=p=0:s=x "$file" | head -1)
 fi
 case "$W" in ''|*[!0-9]*) W=0 ;; esac
